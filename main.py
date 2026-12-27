@@ -1,7 +1,4 @@
-import os
 import sys
-import time
-import signal
 import uvicorn
 from pathlib import Path
 
@@ -24,19 +21,21 @@ if sys.platform == "win32":
     except Exception:
         pass
 
+
 def print_banner():
     banner = f"""
 ======================================================================
   [+] HONEYGUARD - DECEPTION SENTINEL & THREAT INTEL SOC
 ======================================================================
-  [*] Fake SSH Honeypot:     0.0.0.0:{settings.HONEYPOT_SSH_PORT} (Banner: {settings.SSH_BANNER})
-  [*] Fake HTTP Honeypot:    http://0.0.0.0:{settings.HONEYPOT_HTTP_PORT}
-  [*] SOC Live Dashboard:    http://127.0.0.1:{settings.DASHBOARD_PORT}
+  [*] Fake SSH Honeypot:     {settings.HONEYPOT_SSH_HOST}:{settings.HONEYPOT_SSH_PORT} (Banner: {settings.SSH_BANNER})
+  [*] Fake HTTP Honeypot:    http://{settings.HONEYPOT_HTTP_HOST}:{settings.HONEYPOT_HTTP_PORT}
+  [*] SOC Live Dashboard:    http://{settings.DASHBOARD_HOST}:{settings.DASHBOARD_PORT}
   [*] Threat JSONL Log:      {settings.JSON_LOG_PATH}
   [*] IoC Database:          {settings.DB_PATH}
 ======================================================================
     """
     print(banner)
+
 
 def main():
     print_banner()
@@ -52,27 +51,22 @@ def main():
     ssh_service.start()
     http_service.start()
 
-    # 3. Handle graceful shutdown
-    def handle_exit(signum, frame):
-        logger.info("\n[!] Shutting down HoneyGuard services...")
-        ssh_service.stop()
-        http_service.stop()
-        sys.exit(0)
-
-    signal.signal(signal.SIGINT, handle_exit)
-    signal.signal(signal.SIGTERM, handle_exit)
-
-    # 4. Start FastAPI Uvicorn Server (blocks in main thread)
+    # 3. Start FastAPI Uvicorn Server and guarantee honeypot cleanup on shutdown
     logger.info(f"[+] Starting HoneyGuard Dashboard on http://{settings.DASHBOARD_HOST}:{settings.DASHBOARD_PORT}")
     try:
         uvicorn.run(
             app,
             host=settings.DASHBOARD_HOST,
             port=settings.DASHBOARD_PORT,
-            log_level="warning"
+            log_level="warning",
         )
     except KeyboardInterrupt:
-        handle_exit(None, None)
+        pass
+    finally:
+        logger.info("[!] Shutting down HoneyGuard services...")
+        ssh_service.stop()
+        http_service.stop()
+
 
 if __name__ == "__main__":
     main()

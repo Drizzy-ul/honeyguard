@@ -1,56 +1,101 @@
-import time
 import threading
-import requests
-import asyncio
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from typing import Dict, Any, List, Optional, Callable
+from typing import Dict, Any, List, Callable
+import requests
+
 from core.config import settings
 from core.logger import logger
 
-# In-memory alert cooldown tracker: {ip_or_key: last_alert_time}
+# Thread-safe alert cooldown tracker: {ip_or_key: last_alert_time}
 _ALERT_COOLDOWN: Dict[str, float] = {}
+_COOLDOWN_LOCK = threading.Lock()
+_MAX_COOLDOWN_KEYS = 4096
+
+# Bounded background thread pool so outgoing webhook calls never stall honeypot sockets
+_WEBHOOK_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="WebhookWorker")
 
 # Listeners for real-time WebSocket broadcasting
 _WS_LISTENERS: List[Callable[[Dict[str, Any]], Any]] = []
+_WS_LOCK = threading.Lock()
+
 
 def register_ws_listener(listener: Callable[[Dict[str, Any]], Any]):
-    if listener not in _WS_LISTENERS:
-        _WS_LISTENERS.append(listener)
+    with _WS_LOCK:
+        if listener not in _WS_LISTENERS:
+            _WS_LISTENERS.append(listener)
+
 
 def unregister_ws_listener(listener: Callable[[Dict[str, Any]], Any]):
-    if listener in _WS_LISTENERS:
-        _WS_LISTENERS.remove(listener)
+    with _WS_LOCK:
+        if listener in _WS_LISTENERS:
+            _WS_LISTENERS.remove(listener)
+
 
 def broadcast_to_dashboards(event: Dict[str, Any]):
     """Send event to all active dashboard WebSocket clients."""
-    for listener in list(_WS_LISTENERS):
+    with _WS_LOCK:
+        listeners = list(_WS_LISTENERS)
+    for listener in listeners:
         try:
             listener(event)
         except Exception as e:
             logger.debug(f"Failed to push to WS listener: {e}")
 
+
 class AlertDispatcher:
-    """Dispatches real-time alerts to Discord and Slack with rate limiting."""
+    """Dispatches real-time alerts to Discord and Slack asynchronously with rate limiting."""
 
     SEVERITY_COLORS = {
         "CRITICAL": 0xFF0033,  # Crimson Red
         "HIGH": 0xFF6600,      # Neon Orange
         "MEDIUM": 0xFFCC00,    # Amber Yellow
-        "LOW": 0x0099FF        # Electric Blue
+        "LOW": 0x0099FF,       # Electric Blue
     }
 
     @classmethod
-    def should_alert(cls, key: str, cooldown_seconds: int = settings.ALERT_COOLDOWN_SECONDS) -> bool:
+    def should_alert(cls, key: str, cooldown_seconds: int = None) -> bool:
+        if cooldown_seconds is None:
+            cooldown_seconds = settings.ALERT_COOLDOWN_SECONDS
         now = time.time()
-        last_time = _ALERT_COOLDOWN.get(key, 0)
-        if (now - last_time) >= cooldown_seconds:
-            _ALERT_COOLDOWN[key] = now
-            return True
-        return False
+        with _COOLDOWN_LOCK:
+            # Periodically prune expired keys so memory stays bounded
+            if len(_ALERT_COOLDOWN) > _MAX_COOLDOWN_KEYS:
+                expired = [k for k, ts in _ALERT_COOLDOWN.items() if (now - ts) >= cooldown_seconds]
+                for k in expired:
+                    del _ALERT_COOLDOWN[k]
+                if len(_ALERT_COOLDOWN) > _MAX_COOLDOWN_KEYS:
+                    _ALERT_COOLDOWN.clear()
+
+            last_time = _ALERT_COOLDOWN.get(key, 0.0)
+            if (now - last_time) >= cooldown_seconds:
+                _ALERT_COOLDOWN[key] = now
+                return True
+            return False
+
+    @classmethod
+    def _post_discord(cls, url: str, payload: Dict[str, Any]):
+        try:
+            resp = requests.post(url, json=payload, timeout=4)
+            if resp.status_code >= 400:
+                logger.warning(f"Discord webhook returned HTTP {resp.status_code}")
+        except Exception as e:
+            logger.error(f"Failed to dispatch Discord webhook: {e}")
+
+    @classmethod
+    def _post_slack(cls, url: str, payload: Dict[str, Any]):
+        try:
+            resp = requests.post(url, json=payload, timeout=4)
+            if resp.status_code >= 400:
+                logger.warning(f"Slack webhook returned HTTP {resp.status_code}")
+        except Exception as e:
+            logger.error(f"Failed to dispatch Slack webhook: {e}")
 
     @classmethod
     def send_discord_alert(cls, event: Dict[str, Any]):
-        if not settings.DISCORD_WEBHOOK_URL:
+        url = (settings.DISCORD_WEBHOOK_URL or "").strip()
+        if not url:
             return
 
         ip = event.get("src_ip", "Unknown")
@@ -67,7 +112,6 @@ class AlertDispatcher:
         mitre = event.get("mitre_technique", "N/A")
         tags = ", ".join(event.get("ioc_tags", [])) or "None"
 
-        # Build payload / credentials detail
         details = []
         if event.get("username"):
             details.append(f"**Username:** `{event['username']}`")
@@ -76,7 +120,7 @@ class AlertDispatcher:
         if event.get("http_method") and event.get("http_path"):
             details.append(f"**HTTP:** `{event['http_method']} {event['http_path']}`")
         if event.get("payload"):
-            payload_sample = event['payload'][:250] + "..." if len(event['payload']) > 250 else event['payload']
+            payload_sample = event["payload"][:250] + "..." if len(event["payload"]) > 250 else event["payload"]
             details.append(f"**Payload/Cmd:** ```{payload_sample}```")
 
         embed = {
@@ -89,7 +133,7 @@ class AlertDispatcher:
                 {"name": "MITRE ATT&CK", "value": mitre, "inline": True},
                 {"name": "IoC Tags", "value": f"`{tags}`", "inline": False},
             ],
-            "footer": {"text": f"HoneyGuard SIEM • Timestamp: {event.get('timestamp')}"}
+            "footer": {"text": f"HoneyGuard SIEM • Timestamp: {event.get('timestamp')}"},
         }
 
         if details:
@@ -98,17 +142,14 @@ class AlertDispatcher:
         payload = {
             "username": "HoneyGuard SOC Sentinel",
             "avatar_url": "https://raw.githubusercontent.com/feathericons/feather/master/icons/shield.png",
-            "embeds": [embed]
+            "embeds": [embed],
         }
-
-        try:
-            requests.post(settings.DISCORD_WEBHOOK_URL, json=payload, timeout=3)
-        except Exception as e:
-            logger.error(f"Failed to dispatch Discord webhook: {e}")
+        _WEBHOOK_EXECUTOR.submit(cls._post_discord, url, payload)
 
     @classmethod
     def send_slack_alert(cls, event: Dict[str, Any]):
-        if not settings.SLACK_WEBHOOK_URL:
+        url = (settings.SLACK_WEBHOOK_URL or "").strip()
+        if not url:
             return
 
         ip = event.get("src_ip", "Unknown")
@@ -122,21 +163,53 @@ class AlertDispatcher:
         org = event.get("org", "Unknown")
         mitre = event.get("mitre_technique", "N/A")
 
-        text = f"🚨 *[HoneyGuard Alert]* *{severity}* Threat detected on *{service}* Honeypot from `{ip}` ({country}, {org}) - MITRE: {mitre}"
-        payload = {"text": text}
+        text = (
+            f"🚨 *[HoneyGuard Alert]* *{severity}* Threat detected on *{service}* Honeypot "
+            f"from `{ip}` ({country}, {org}) - MITRE: {mitre}"
+        )
+        _WEBHOOK_EXECUTOR.submit(cls._post_slack, url, {"text": text})
 
-        try:
-            requests.post(settings.SLACK_WEBHOOK_URL, json=payload, timeout=3)
-        except Exception as e:
-            logger.error(f"Failed to dispatch Slack webhook: {e}")
+    @classmethod
+    def send_test_webhooks(cls) -> Dict[str, str]:
+        """Synchronously send a test ping to configured webhooks and return per-channel status."""
+        results: Dict[str, str] = {}
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        discord_url = (settings.DISCORD_WEBHOOK_URL or "").strip()
+        if discord_url:
+            try:
+                resp = requests.post(
+                    discord_url,
+                    json={
+                        "username": "HoneyGuard SOC Sentinel",
+                        "content": f"✅ **HoneyGuard Webhook Test** — SOC alerting active (`{now_iso}`).",
+                    },
+                    timeout=4,
+                )
+                results["discord"] = "ok" if resp.status_code < 400 else f"HTTP {resp.status_code}"
+            except Exception as e:
+                results["discord"] = f"failed ({e})"
+
+        slack_url = (settings.SLACK_WEBHOOK_URL or "").strip()
+        if slack_url:
+            try:
+                resp = requests.post(
+                    slack_url,
+                    json={"text": f"✅ *HoneyGuard Webhook Test* — SOC alerting active (`{now_iso}`)."},
+                    timeout=4,
+                )
+                results["slack"] = "ok" if resp.status_code < 400 else f"HTTP {resp.status_code}"
+            except Exception as e:
+                results["slack"] = f"failed ({e})"
+
+        return results
 
     @classmethod
     def dispatch(cls, event: Dict[str, Any]):
-        """Dispatches event to active Dashboards, Webhooks, and Threat Logs asynchronously."""
+        """Dispatches event to active Dashboards and configured Webhooks."""
         broadcast_to_dashboards(event)
-        if settings.DISCORD_WEBHOOK_URL:
-            threading.Thread(target=cls.send_discord_alert, args=(event,), daemon=True).start()
-        if settings.SLACK_WEBHOOK_URL:
-            threading.Thread(target=cls.send_slack_alert, args=(event,), daemon=True).start()
+        cls.send_discord_alert(event)
+        cls.send_slack_alert(event)
+
 
 alert_dispatcher = AlertDispatcher()
